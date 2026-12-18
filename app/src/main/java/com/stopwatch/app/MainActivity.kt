@@ -23,26 +23,31 @@ import com.google.mlkit.vision.pose.Pose
 import com.google.mlkit.vision.pose.PoseDetection
 import com.google.mlkit.vision.pose.defaults.PoseDetectorOptions
 import com.google.mlkit.vision.pose.PoseLandmark
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.math.max
 
 class MainActivity : AppCompatActivity() {
     private lateinit var preview: PreviewView
     private lateinit var status: TextView
     private lateinit var timerText: TextView
     private lateinit var phase: TextView
-    private lateinit var zoneFrame: View
+    private lateinit var greenLight: TextView
+    private lateinit var yellowLight: TextView
+    private lateinit var redLight: TextView
+    private lateinit var penaltyLog: TextView
     private val cameraExecutor = Executors.newSingleThreadExecutor()
     private val detector by lazy {
         PoseDetection.getClient(PoseDetectorOptions.Builder()
             .setDetectorMode(PoseDetectorOptions.STREAM_MODE).build())
     }
-    private val tone by lazy { ToneGenerator(AudioManager.STREAM_NOTIFICATION, 80) }
+    // Alarm stream + maximum ToneGenerator volume. Actual loudness also depends on phone volume.
+    private val tone by lazy { ToneGenerator(AudioManager.STREAM_ALARM, 100) }
     private val processing = AtomicBoolean(false)
 
-    // Image-space ROI and estimated floor-contact band.
-    // These are starter calibration values, not a guaranteed physical 1x1 m measurement.
+    // Image-space zone. Calibrate these values for the actual camera position.
     private val zoneLeft = 0.18f
     private val zoneRight = 0.82f
     private val zoneTop = 0.48f
@@ -64,8 +69,13 @@ class MainActivity : AppCompatActivity() {
         status = findViewById(R.id.status)
         timerText = findViewById(R.id.timer)
         phase = findViewById(R.id.phase)
-        zoneFrame = findViewById(R.id.zoneFrame)
-        findViewById<Button>(R.id.reset).setOnClickListener { resetTimer() }
+        greenLight = findViewById(R.id.greenLight)
+        yellowLight = findViewById(R.id.yellowLight)
+        redLight = findViewById(R.id.redLight)
+        penaltyLog = findViewById(R.id.penaltyLog)
+        findViewById<Button>(R.id.reset).setOnClickListener { resetTimer("СБРОС ВРУЧНУЮ") }
+        loadPenaltyLog()
+        updateLights(0L)
         if (hasCameraPermission()) startCamera()
         else ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), 40)
     }
@@ -83,12 +93,9 @@ class MainActivity : AppCompatActivity() {
         val providerFuture = ProcessCameraProvider.getInstance(this)
         providerFuture.addListener({
             val provider = providerFuture.get()
-            val previewUseCase = Preview.Builder().build().also {
-                it.setSurfaceProvider(preview.surfaceProvider)
-            }
+            val previewUseCase = Preview.Builder().build().also { it.setSurfaceProvider(preview.surfaceProvider) }
             val analysis = ImageAnalysis.Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .build()
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
             analysis.setAnalyzer(cameraExecutor) { proxy ->
                 val media = proxy.image
                 if (media == null || !processing.compareAndSet(false, true)) {
@@ -98,7 +105,9 @@ class MainActivity : AppCompatActivity() {
                 val image = InputImage.fromMediaImage(media, proxy.imageInfo.rotationDegrees)
                 detector.process(image)
                     .addOnSuccessListener { pose -> evaluatePose(pose, image.width, image.height) }
-                    .addOnFailureListener { runOnUiThread { status.text = "ОШИБКА РАСПОЗНАВАНИЯ" } }
+                    .addOnFailureListener {
+                        runOnUiThread { status.text = "ОШИБКА РАСПОЗНАВАНИЯ" }
+                    }
                     .addOnCompleteListener {
                         processing.set(false)
                         proxy.close()
@@ -114,6 +123,7 @@ class MainActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
+    @Synchronized
     private fun evaluatePose(pose: Pose, imageWidth: Int, imageHeight: Int) {
         val left = pose.getPoseLandmark(PoseLandmark.LEFT_FOOT_INDEX)
         val right = pose.getPoseLandmark(PoseLandmark.RIGHT_FOOT_INDEX)
@@ -135,27 +145,46 @@ class MainActivity : AppCompatActivity() {
             return y >= zoneBottom - floorBand
         }
 
-        // Treat either foot as supporting contact; pause only when both feet are clearly airborne.
+        val anyFootVisible = valid(left) || valid(right) || valid(leftHeel) || valid(rightHeel) || valid(leftAnkle) || valid(rightAnkle)
         val leftContact = nearFloor(left) || nearFloor(leftHeel) || nearFloor(leftAnkle)
         val rightContact = nearFloor(right) || nearFloor(rightHeel) || nearFloor(rightAnkle)
-        val anyFootVisible = valid(left) || valid(right) || valid(leftHeel) || valid(rightHeel)
         val contactNow = leftContact || rightContact
         val now = SystemClock.elapsedRealtime()
+
+        // IMPORTANT: if neither foot is detected, clear the whole attempt, not pause it.
+        if (!anyFootVisible) {
+            accumulatedMs = 0L
+            contactStartedAt = 0L
+            inContact = false
+            reached1 = false
+            reached3 = false
+            reached5 = false
+            runOnUiThread {
+                timerText.text = "00:00.0"
+                phase.text = "ОЖИДАНИЕ"
+                phase.setTextColor(Color.WHITE)
+                status.text = "НОГИ НЕ ОБНАРУЖЕНЫ — ТАЙМЕР СБРОШЕН"
+                updateLights(0L)
+            }
+            return
+        }
 
         if (contactNow) {
             if (!inContact) {
                 inContact = true
                 contactStartedAt = now
             }
-        } else if (inContact && anyFootVisible) {
+        } else if (inContact) {
             accumulatedMs += now - contactStartedAt
             inContact = false
+            contactStartedAt = 0L
         }
 
         val total = accumulatedMs + if (inContact) now - contactStartedAt else 0L
         runOnUiThread {
-            if (now - lastUiUpdate > 100) {
+            if (now - lastUiUpdate > 80) {
                 timerText.text = formatTime(total)
+                updateLights(total)
                 lastUiUpdate = now
             }
             when {
@@ -163,20 +192,23 @@ class MainActivity : AppCompatActivity() {
                     reached5 = true; reached3 = true; reached1 = true
                     phase.text = "ШТРАФ"
                     phase.setTextColor(Color.RED)
-                    status.text = "5 СЕКУНД — СОБЫТИЕ ЗАФИКСИРОВАНО"
-                    tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 900)
+                    status.text = "5 СЕКУНД — ШТРАФ ЗАПИСАН"
+                    playLoudAlert()
+                    addPenalty("5 секунд контакта")
                 }
                 total >= 3000 && !reached3 -> {
                     reached3 = true; reached1 = true
                     phase.text = "ПРЕДУПРЕЖДЕНИЕ"
                     phase.setTextColor(Color.YELLOW)
-                    tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 500)
+                    status.text = "3 СЕКУНДЫ — ПРЕДУПРЕЖДЕНИЕ"
+                    tone.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 900)
                 }
                 total >= 1000 && !reached1 -> {
                     reached1 = true
                     phase.text = "ВНИМАНИЕ"
                     phase.setTextColor(Color.GREEN)
-                    tone.startTone(ToneGenerator.TONE_PROP_BEEP, 250)
+                    status.text = "1 СЕКУНДА — ВНИМАНИЕ"
+                    tone.startTone(ToneGenerator.TONE_PROP_BEEP2, 650)
                 }
                 inContact -> {
                     phase.text = "КОНТАКТ"
@@ -186,21 +218,51 @@ class MainActivity : AppCompatActivity() {
                 else -> {
                     phase.text = "ПАУЗА"
                     phase.setTextColor(Color.LTGRAY)
-                    status.text = if (anyFootVisible) "ОТРЫВ — ТАЙМЕР НА ПАУЗЕ" else "НОГИ НЕ ОБНАРУЖЕНЫ"
+                    status.text = "НОГИ В КАДРЕ, НО КОНТАКТА НЕТ — ТАЙМЕР НА ПАУЗЕ"
                 }
             }
         }
     }
 
-    private fun resetTimer() {
+    private fun updateLights(ms: Long) {
+        val greenOn = ms >= 1000L
+        val yellowOn = ms >= 3000L
+        val redOn = ms >= 5000L
+        greenLight.setTextColor(if (greenOn) Color.rgb(0, 255, 70) else Color.rgb(55, 75, 60))
+        yellowLight.setTextColor(if (yellowOn) Color.YELLOW else Color.rgb(80, 75, 45))
+        redLight.setTextColor(if (redOn) Color.RED else Color.rgb(85, 45, 45))
+    }
+
+    private fun playLoudAlert() {
+        tone.startTone(ToneGenerator.TONE_CDMA_EMERGENCY_RINGBACK, 1800)
+    }
+
+    private fun addPenalty(reason: String) {
+        val stamp = SimpleDateFormat("dd.MM.yyyy HH:mm:ss", Locale.getDefault()).format(Date())
+        val entry = "$stamp — ШТРАФ: $reason"
+        val prefs = getSharedPreferences("stop_watch", MODE_PRIVATE)
+        val old = prefs.getString("penalties", "") ?: ""
+        val updated = if (old.isBlank()) entry else "$entry\n$old"
+        prefs.edit().putString("penalties", updated).apply()
+        penaltyLog.text = updated
+    }
+
+    private fun loadPenaltyLog() {
+        penaltyLog.text = getSharedPreferences("stop_watch", MODE_PRIVATE)
+            .getString("penalties", "Журнал пока пуст") ?: "Журнал пока пуст"
+    }
+
+    @Synchronized
+    private fun resetTimer(message: String) {
         accumulatedMs = 0L
         contactStartedAt = 0L
         inContact = false
         reached1 = false; reached3 = false; reached5 = false
         timerText.text = "00:00.0"
         phase.text = "ОЖИДАНИЕ"
-        phase.setTextColor(Color.GREEN)
-        status.text = "ИЩУ НОГИ В ЗОНЕ"
+        phase.setTextColor(Color.WHITE)
+        status.text = message
+        updateLights(0L)
     }
 
     private fun formatTime(ms: Long): String {
